@@ -6,13 +6,14 @@ from pathlib import Path
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, g, jsonify, render_template, request
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
 app = Flask(__name__)
 LEGACY_DB = Path(__file__).with_name("expenses.db")
 MIGRATION_KEY = "sqlite_import_v1"
+USERNAME_MIGRATION_KEY = "username_partition_v1"
 
 mongo_client = None
 mongo_database = None
@@ -34,6 +35,17 @@ def handle_mongo_error(exc):
     return jsonify(error="MongoDB storage is unavailable"), 503
 
 
+@app.before_request
+def identify_user():
+    if not request.path.startswith("/api/"):
+        return
+    username = request.headers.get("X-Username", "").strip()
+    if not username or len(username) > 40:
+        return jsonify(error="Enter a username of up to 40 characters"), 400
+    g.username = username
+    g.username_key = username.casefold()
+
+
 def mongo_id(value):
     try:
         return ObjectId(value)
@@ -42,10 +54,8 @@ def mongo_id(value):
 
 
 def import_legacy_data(database):
-    if database["_app_metadata"].find_one({"_id": MIGRATION_KEY}):
-        return
-
-    if LEGACY_DB.exists():
+    metadata = database["_app_metadata"]
+    if not metadata.find_one({"_id": MIGRATION_KEY}) and LEGACY_DB.exists():
         with sqlite3.connect(LEGACY_DB) as conn:
             conn.row_factory = sqlite3.Row
             tables = {
@@ -79,6 +89,7 @@ def import_legacy_data(database):
                         {"_id": f"sqlite-section-{section['id']}"},
                         {
                             "_id": f"sqlite-section-{section['id']}",
+                            "username_key": "default",
                             "name": section["name"],
                             "position": position,
                             "expenses": expenses_by_section.get(section["id"], []),
@@ -86,9 +97,19 @@ def import_legacy_data(database):
                         upsert=True,
                     )
 
-    database["_app_metadata"].update_one(
+    metadata.update_one(
         {"_id": MIGRATION_KEY}, {"$setOnInsert": {"done": True}}, upsert=True
     )
+    if not metadata.find_one({"_id": USERNAME_MIGRATION_KEY}):
+        database["sections"].update_many(
+            {"username_key": {"$exists": False}},
+            {"$set": {"username_key": "default"}},
+        )
+        metadata.update_one(
+            {"_id": USERNAME_MIGRATION_KEY},
+            {"$setOnInsert": {"done": True}},
+            upsert=True,
+        )
 
 
 def get_database():
@@ -106,10 +127,6 @@ def get_database():
         client.admin.command("ping")
         database = client[os.environ.get("MONGO_DB_NAME", "expense_tracker")]
         import_legacy_data(database)
-        if database["sections"].count_documents({}) == 0:
-            database["sections"].insert_one(
-                {"name": "Section 1", "position": 0, "expenses": []}
-            )
     except Exception:
         client.close()
         raise
@@ -149,7 +166,7 @@ def index():
 @app.get("/api/sections")
 def list_sections():
     sections = get_database()["sections"].find(
-        {}, {"name": 1, "position": 1}
+        {"username_key": g.username_key}, {"name": 1, "position": 1}
     ).sort("position", 1)
     return jsonify(
         [{"id": str(section["_id"]), "name": section["name"]} for section in sections]
@@ -162,9 +179,18 @@ def add_section():
     if not name:
         return error("Section name is required")
     collection = get_database()["sections"]
-    last_section = collection.find_one(sort=[("position", -1)])
+    last_section = collection.find_one(
+        {"username_key": g.username_key}, sort=[("position", -1)]
+    )
     position = last_section["position"] + 1 if last_section else 0
-    result = collection.insert_one({"name": name, "position": position, "expenses": []})
+    result = collection.insert_one(
+        {
+            "username_key": g.username_key,
+            "name": name,
+            "position": position,
+            "expenses": [],
+        }
+    )
     return jsonify(id=str(result.inserted_id), name=name), 201
 
 
@@ -174,7 +200,8 @@ def rename_section(sid):
     if not name:
         return error("Section name is required")
     result = get_database()["sections"].update_one(
-        {"_id": mongo_id(sid)}, {"$set": {"name": name}}
+        {"_id": mongo_id(sid), "username_key": g.username_key},
+        {"$set": {"name": name}},
     )
     if not result.matched_count:
         return jsonify(error="Section not found"), 404
@@ -183,7 +210,9 @@ def rename_section(sid):
 
 @app.delete("/api/sections/<sid>")
 def delete_section(sid):
-    result = get_database()["sections"].delete_one({"_id": mongo_id(sid)})
+    result = get_database()["sections"].delete_one(
+        {"_id": mongo_id(sid), "username_key": g.username_key}
+    )
     if not result.deleted_count:
         return jsonify(error="Section not found"), 404
     return jsonify(ok=True)
@@ -192,7 +221,7 @@ def delete_section(sid):
 @app.get("/api/sections/<sid>/expenses")
 def list_expenses(sid):
     section = get_database()["sections"].find_one(
-        {"_id": mongo_id(sid)}, {"expenses": 1}
+        {"_id": mongo_id(sid), "username_key": g.username_key}, {"expenses": 1}
     )
     if section is None:
         return jsonify(error="Section not found"), 404
@@ -220,7 +249,7 @@ def add_expense(sid):
         return error("Enter a name, a date and a valid cost")
     name, day, cost_paise = values
     result = get_database()["sections"].update_one(
-        {"_id": mongo_id(sid)},
+        {"_id": mongo_id(sid), "username_key": g.username_key},
         {
             "$push": {
                 "expenses": {
@@ -240,7 +269,7 @@ def add_expense(sid):
 @app.delete("/api/expenses/<eid>")
 def delete_expense(eid):
     result = get_database()["sections"].update_one(
-        {"expenses._id": mongo_id(eid)},
+        {"username_key": g.username_key, "expenses._id": mongo_id(eid)},
         {"$pull": {"expenses": {"_id": mongo_id(eid)}}},
     )
     if not result.modified_count:

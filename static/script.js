@@ -2,11 +2,12 @@ const $ = (s) => document.querySelector(s);
 const money = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" });
 let sections = [];
 let active = null;
+let username = "";
 
 async function api(url, method = "GET", data) {
   const res = await fetch(url, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Username": username },
     body: data && JSON.stringify(data),
   });
   const json = await res.json();
@@ -112,5 +113,32 @@ $("#form").onsubmit = async (e) => {
   await loadExpenses();
 };
 
+async function enterUsername(name) {
+  username = name.trim();
+  if (!username) return;
+  localStorage.setItem("expense-tracker-username", username);
+  $("#current-user").textContent = username;
+  $("#welcome").hidden = true;
+  $("#tracker").hidden = false;
+  await loadSections();
+}
+
+$("#username-form").onsubmit = async (e) => {
+  e.preventDefault();
+  await enterUsername($("#username").value);
+};
+
+$("#switch-user").onclick = () => {
+  $("#tracker").hidden = true;
+  $("#welcome").hidden = false;
+  $("#username").value = "";
+  $("#username").focus();
+};
+
 $("#form").date.value = today();
-loadSections();
+const savedUsername = localStorage.getItem("expense-tracker-username");
+if (savedUsername) {
+  enterUsername(savedUsername);
+} else {
+  $("#username").focus();
+}

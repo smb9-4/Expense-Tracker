@@ -7,7 +7,20 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
-  <main>
+  <section id="welcome" class="welcome">
+    <form id="username-form" class="welcome-card">
+      <h1>Welcome to Expense Tracker</h1>
+      <p>Enter your username to view and manage your expenses.</p>
+      <input id="username" name="username" maxlength="40" autocomplete="username"
+             placeholder="Your username" required>
+      <button>Continue</button>
+    </form>
+  </section>
+  <main id="tracker" hidden>
+    <header class="user-bar">
+      <span>Expenses for <strong id="current-user"></strong></span>
+      <button id="switch-user" type="button">Switch user</button>
+    </header>
     <nav id="tabs"></nav>
     <section class="panel">
       <form id="form">
